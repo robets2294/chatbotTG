@@ -9,7 +9,7 @@ from .telegram_bot import TelegramBot
 bp = Blueprint("gastos", __name__)
 
 AMOUNT_REGEX = re.compile(
-    r"(?:\$|S/|s/|soles|pesos|usd|dólares|dolores)?\s*([0-9]+(?:[.,][0-9]{3})*(?:[.,][0-9]+)?)",
+    r"(?:\$|S/|s/|soles|pesos|usd|dólares|dolores)?\s*([+-]?[0-9]+(?:[.,][0-9]{3})*(?:[.,][0-9]+)?)",
     re.IGNORECASE,
 )
 
@@ -19,13 +19,13 @@ def parse_message(text: str) -> tuple[str, float]:
     if not text:
         raise ValueError("El mensaje está vacío")
 
-    matches = AMOUNT_REGEX.findall(text)
+    matches = list(AMOUNT_REGEX.finditer(text))
     if not matches:
         raise ValueError("No se encontró un monto válido en el texto")
 
-    raw_amount = matches[-1]
-    last_index = text.rfind(raw_amount)
-    description = text[:last_index].strip()
+    last_match = matches[-1]
+    raw_amount = last_match.group(1)
+    description = text[: last_match.start()].strip()
     if not description:
         description = "Sin descripción"
 
@@ -54,16 +54,29 @@ def create_blueprint(storage: ExcelStorage, telegram_bot: TelegramBot | None = N
 
         try:
             description, amount = parse_message(text)
-            storage.save_gasto(description, amount)
-            total_spent = storage.get_total()
-            return jsonify(
-                {
-                    "status": "ok",
-                    "description": description,
-                    "amount": amount,
-                    "total_spent": total_spent,
-                }
-            )
+            response_data = {
+                "status": "ok",
+                "description": description,
+                "amount": amount,
+            }
+
+            adjusted = False
+            if amount < 0 and description != "Sin descripción":
+                adjusted = storage.adjust_last_matching(description, amount)
+                if adjusted:
+                    total_spent = storage.get_total()
+                    response_data["message"] = "Ajuste aplicado a la última entrada con la misma descripción."
+
+            if not adjusted:
+                storage.save_gasto(description, amount)
+                total_spent = storage.get_total()
+                if amount < 0:
+                    response_data["message"] = "El gasto negativo se guardó como fila nueva y resta del total."
+                else:
+                    response_data["message"] = "Gasto registrado."
+
+            response_data["total_spent"] = total_spent
+            return jsonify(response_data)
         except ValueError as exc:
             return jsonify({"status": "error", "message": str(exc)}), 400
 
@@ -71,6 +84,16 @@ def create_blueprint(storage: ExcelStorage, telegram_bot: TelegramBot | None = N
     def total():
         total_spent = storage.get_total()
         return jsonify({"status": "ok", "total_spent": total_spent})
+
+    @bp.route("/export", methods=["GET"])
+    def export():
+        rows = storage.read_all()
+        return jsonify({"status": "ok", "rows": rows})
+
+    @bp.route("/clear", methods=["POST"])
+    def clear():
+        storage.clear()
+        return jsonify({"status": "ok", "message": "Datos borrados."})
 
     @bp.route("/telegram", methods=["POST"])
     def telegram_webhook():
@@ -113,21 +136,34 @@ def create_blueprint(storage: ExcelStorage, telegram_bot: TelegramBot | None = N
 
         try:
             description, amount = parse_message(text)
-            storage.save_gasto(description, amount)
-            total_spent = storage.get_total()
-
             response_data = {
                 "status": "ok",
                 "description": description,
                 "amount": amount,
-                "total_spent": total_spent,
             }
+
+            adjusted = False
+            if amount < 0 and description != "Sin descripción":
+                adjusted = storage.adjust_last_matching(description, amount)
+                if adjusted:
+                    total_spent = storage.get_total()
+                    response_data["message"] = "Ajuste aplicado a la última entrada con la misma descripción."
+
+            if not adjusted:
+                storage.save_gasto(description, amount)
+                total_spent = storage.get_total()
+                if amount < 0:
+                    response_data["message"] = "El gasto negativo se guardó como fila nueva y resta del total."
+                else:
+                    response_data["message"] = "Gasto registrado."
+
+            response_data["total_spent"] = total_spent
 
             if telegram_bot is not None:
                 try:
                     telegram_bot.send_message(
                         chat_id,
-                        f"Gasto registrado: {description} - {amount}\nTotal acumulado: {total_spent}",
+                        f"{response_data.get('message', 'Gasto registrado:')} {description} - {amount}\nTotal acumulado: {response_data['total_spent']}",
                     )
                 except requests.exceptions.RequestException as send_error:
                     response_data["telegram_error"] = str(send_error)

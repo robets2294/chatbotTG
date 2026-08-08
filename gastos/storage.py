@@ -1,4 +1,5 @@
 import os
+import re
 from datetime import datetime
 
 import pandas as pd
@@ -36,7 +37,11 @@ class ExcelStorage:
 
     def _add_total_column(self, df: pd.DataFrame) -> pd.DataFrame:
         df = df.copy()
-        df["Total"] = df["Monto"].cumsum()
+        total_values = df["Monto"].where(
+            (df["Descripción"] != "Sin descripción") | (df["Monto"] < 0),
+            0.0,
+        )
+        df["Total"] = total_values.cumsum()
         return df
 
     def save_gasto(self, description: str, amount: float) -> None:
@@ -55,6 +60,24 @@ class ExcelStorage:
         df = self._add_total_column(df)
         df.to_excel(self.excel_file, index=False)
 
+    def adjust_last_matching(self, description: str, amount: float) -> bool:
+        if not os.path.exists(self.excel_file):
+            return False
+
+        df = pd.read_excel(self.excel_file)
+        mask = df["Descripción"].astype(str).str.contains(description, case=False, na=False)
+        if not mask.any():
+            return False
+
+        last_index = df[mask].last_valid_index()
+        if last_index is None:
+            return False
+
+        df.at[last_index, "Monto"] = float(df.at[last_index, "Monto"]) + amount
+        df = self._add_total_column(df)
+        df.to_excel(self.excel_file, index=False)
+        return True
+
     def get_total(self) -> float:
         if not os.path.exists(self.excel_file):
             return 0.0
@@ -65,3 +88,14 @@ class ExcelStorage:
             df.to_excel(self.excel_file, index=False)
 
         return float(df["Total"].iat[-1])
+
+    def read_all(self) -> list[dict[str, object]]:
+        if not os.path.exists(self.excel_file):
+            return []
+
+        df = pd.read_excel(self.excel_file)
+        return df.to_dict(orient="records")
+
+    def clear(self) -> None:
+        if os.path.exists(self.excel_file):
+            os.remove(self.excel_file)
